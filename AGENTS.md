@@ -197,3 +197,18 @@ public_bus().publish(PublicMessages.DEBUG_TEXT, DrawText(...))
 - **终端**：`Keeper` 的 traceback 都在这里，**盯着它**
 - 单帧/多帧逻辑**可以脱离 GUI 测**：`Observation` / `Prediction` 都是普通 dataclass，
   直接构造对象调 `solve()` / `step()` 即可（**写单元测试优先用这条路**）
+
+---
+
+## 11. 已验证的环境事实（2026-11-09）
+
+- `pygame` 显示可用：默认 `x11`、`wayland`、`dummy` 三种驱动都能 `set_mode`
+- `SDL_VIDEODRIVER=dummy` 能**无头启动** `main.py`（跑满 12 秒不崩，无 traceback）
+  → 可在没有窗口的情况下检查启动期错误
+- ⚠️ 不要把 `SDL_VIDEODRIVER` 设成空字符串 `""`，会报 `windows not available`
+- `KP*` 指**小键盘（Numpad）**，源码只绑了 `K_KP9` 等，**没有备用键**
+  （`sim/managers/keyboard_manager.py:78-85`）。笔记本没有小键盘时：
+  用 `Fn + NumLock` 开启模拟小键盘（`U I O` → `7 8 9`，即 KP9 = `O`），
+  或按需在 `spec_key_func_map` 里补字母备用键
+- 用户已实测：**窗口能弹出，小键盘可用**
+- git 基线：tag `baseline-before-m0`（commit eebf115）
