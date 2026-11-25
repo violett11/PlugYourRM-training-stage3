@@ -149,7 +149,7 @@ class ShotSolution:                # core/bus/dataflow/control.py
 
 | 里程碑 | 验收标准 |
 |---|---|
-| **M0 位姿解算** | 信息面板 `obs_armors` 有数；观测点贴在装甲板上 |
+| **M0 位姿解算** | 信息面板 `obs_armors` 有数；观测点贴在装甲板上。**G 系是 FLU：`rel_pos[0]`=前后(深度)、`rel_pos[1]`=左右(左正)、`rel_pos[2]`=上下** |
 | **M1 最小自瞄** | 静止靶能打中（观测位置直接算云台角 + `fire=True`） |
 | **M2 预测** | 曲线面板 `pred` 领先 `obs`；能打匀速直线目标 |
 | **M3 选板 + 火控** | 小陀螺、前哨站 |
