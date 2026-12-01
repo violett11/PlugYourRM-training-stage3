@@ -32,6 +32,7 @@ from core.bus import public_bus                            # 公告板
 from core.bus.dataflow import ArmorObservation, Prediction, ShotSolution
 from core.bus.messages import PublicMessages               # 栏目名
 from core.entities.property.entity_types import EntityType, TargetType
+from core.algorithms.filters.kalman import KalmanFilter
 from core.interfaces.tracker import Tracker, register_tracker
 
 
@@ -56,6 +57,57 @@ _G = float(cfg.sim.gravity)
 #: 正对度阈值：低于它说明板"斜对/背对"，子弹从侧面进不会结算伤害。
 #: cos(60°) = 0.5 —— 约 60 度以内才算正面。
 HEAD_ON_MIN = 0.5
+
+# =============================================================================
+#  M2：卡尔曼滤波 + 前推提前量
+# =============================================================================
+#  为什么需要：
+#    ① 平滑      —— 观测有噪声，云台会抖
+#    ② 估速度    —— 要打移动目标必须知道目标速度
+#    ③ 前推      —— 子弹飞过去要时间，等飞到了目标已经跑了
+#
+#  状态向量 x = [x, y, z, vx, vy, vz]（6 维，G 系：相对云台中心）
+#  观测     z = [x, y, z]（3 维，就是 PnP 给的位置）
+#
+#  匀速模型（Constant Velocity）：
+#      x' = x + v·dt
+#      v' = v
+# =============================================================================
+_KF_MAX_DT = 0.5          # 两次观测间隔超过它就不预测，直接重置（防卡顿）
+_KF_JUMP_RESET = 0.6      # 观测与预测差超过 0.6 m 视为"换了一块板"→ 重置
+
+#: 过程噪声谱密度（m²/s³）。越大越"不信匀速模型"，跟得快但抖。
+_KF_Q = 3.0
+#: 观测噪声方差（m²）。PnP 的量化/噪声水平，这里按 1cm 估。
+_KF_R = 0.01 ** 2
+
+
+def _kf_F(dt: float) -> np.ndarray:
+    """状态转移矩阵：x' = x + v·dt, v' = v"""
+    F = np.eye(6)
+    F[0, 3] = F[1, 4] = F[2, 5] = dt
+    return F
+
+
+def _kf_Q(dt: float, q: float = _KF_Q) -> np.ndarray:
+    """过程噪声：每个轴独立的匀速模型连续化离散（标准 CV 模型）"""
+    Q = np.zeros((6, 6))
+    for i in range(3):
+        Q[i, i]         = q * dt ** 3 / 3.0
+        Q[i, i + 3]     = q * dt ** 2 / 2.0
+        Q[i + 3, i]     = q * dt ** 2 / 2.0
+        Q[i + 3, i + 3] = q * dt
+    return Q
+
+
+_KF_H = np.zeros((3, 6))
+_KF_H[0, 0] = _KF_H[1, 1] = _KF_H[2, 2] = 1.0     # 只观测位置
+_KF_R_MAT = np.eye(3) * _KF_R
+
+try:
+    _FIRE_DELAY = float(cfg.sim.bullet.fire_delay)   # 判定开火到子弹出现的延迟
+except Exception:
+    _FIRE_DELAY = 0.02
 
 
 def flight_time(distance: float) -> float:
@@ -110,6 +162,11 @@ class YourTracker(Tracker):
         self.frame = str(cfg.sim.frame).upper()
         self._n = 0
 
+        # ---- M2：卡尔曼滤波器（6 维状态：位置 + 速度）----
+        self._kf = KalmanFilter(state_dim=6)
+        self._kf.P = np.eye(6) * 100.0     # 初始很"不确定"
+        self._kf_t = None                  # 上一次观测的时间戳
+
     # -------------------------------------------------------------------------
     # 从这一帧所有板里挑一块：先比"正对程度"，打平时选更近的
     # -------------------------------------------------------------------------
@@ -128,6 +185,40 @@ class YourTracker(Tracker):
         return best
 
     # -------------------------------------------------------------------------
+    # 卡尔曼一步：喂一个观测位置，返回 (滤波后的位置, 估计速度)
+    # -------------------------------------------------------------------------
+    def _kf_step(self, z, t):
+        need_reset = self._kf_t is None
+        dt = 0.0
+        if not need_reset:
+            dt = t - self._kf_t
+            if dt <= 1e-6 or dt > _KF_MAX_DT:
+                need_reset = True
+            else:
+                # 用"上次状态 + 速度×dt"预测本帧，差太多说明换了一块板
+                pred = self._kf.x[:3] + self._kf.x[3:] * dt
+                if float(np.linalg.norm(z - pred)) > _KF_JUMP_RESET:
+                    need_reset = True
+
+        if need_reset:
+            # 重启滤波器：位置直接取观测。
+            # ★ 但速度要留着 —— 一辆车有 4 块板，最正对的那块会随目标移动而切换，
+            #   换板时位置会跳一下，可整辆车的速度没变。丢掉速度就从零重新收敛，很浪费。
+            v_prev = self._kf.x[3:].copy()
+            self._kf.restart()
+            self._kf.P = np.eye(6) * 100.0
+            self._kf.x = np.zeros(6)
+            self._kf.x[0:3] = np.asarray(z, float)
+            if float(np.linalg.norm(v_prev)) < 5.0:      # 只保留合理速度，防止脏数据
+                self._kf.x[3:] = v_prev
+        else:
+            self._kf.predict(_kf_F(dt), _kf_Q(dt))
+
+        self._kf.update(np.asarray(z, float), _KF_H, _KF_R_MAT)
+        self._kf_t = t
+        return self._kf.x[:3].copy(), self._kf.x[3:].copy()
+
+    # -------------------------------------------------------------------------
     # step 是你的工位：每帧被调一次
     # -------------------------------------------------------------------------
     def step(self, obs, self_state):
@@ -141,7 +232,7 @@ class YourTracker(Tracker):
 
         # ★ 关键：板不够正对时，子弹从侧面/背面进入，命中判定不结算伤害。
         #    这种情况下照样瞄准（云台跟着转），但不开火，省子弹。
-        good_angle = head_on_score(armor) >= HEAD_ON_MIN
+        good_angle = head_on_score(armor) >= HEAD_ON_MIN 
 
         # ---- 第 3 步：实体类型 -> 跟踪通道 ----
         if armor.entity_type == EntityType.Rune:
@@ -151,31 +242,39 @@ class YourTracker(Tracker):
         else:
             tt = TargetType.ROBOT
 
-        # ---- 第 4 步：组 Prediction（只给渲染看）----
+        # ---- 第 4 步：卡尔曼滤波 -> 平滑位置 + 估速度 ----
+        # 观测量 = PnP 给的位置（G 系下已经是相对云台）
+        meas = np.asarray(armor.rel_pos, float)
+        if self.frame == "W":
+            meas = meas - np.asarray(self_state.gimbal.pos, float)
+        pos_f, vel_f = self._kf_step(meas, float(obs.timestamp))
+
+        # ---- 第 5 步：前推提前量（子弹飞过去要时间）----
+        # total_delay = 发弹延迟 + 飞行时间；而飞行时间取决于距离，
+        # 距离又取决于前推到哪儿 —— 所以迭代两次收敛。
+        muzzle_rel = (np.asarray(self_state.muzzle.pos, float)
+                      - np.asarray(self_state.gimbal.pos, float))
+        aim_pos = pos_f.copy()
+        total_delay = 0.0
+        for _ in range(2):
+            dist_now = float(np.linalg.norm(aim_pos - muzzle_rel))
+            total_delay = _FIRE_DELAY + flight_time(dist_now)
+            aim_pos = pos_f + vel_f * total_delay
+
+        # ---- 第 6 步：组 Prediction（填【前推后】的位置，只给渲染看）----
         pred = Prediction(
             target_type=tt,
-            center=armor.rel_pos.copy(),
-            armors=[armor.rel_pos.copy()],
+            center=aim_pos.copy(),
+            armors=[aim_pos.copy()],
             timestamp=obs.timestamp,
             is_tracking=True,
         )
 
-        # ---- 第 5 步：算云台该指的角度（★ 必须以【枪口】为原点！）----
-        # 为什么不能直接用云台中心：
-        #   子弹是从枪口发出的，而枪口装在云台前方 0.2m、且比云台中心高 8cm。
-        #   用云台中心算角度，近目标上会差好几度，直接把子弹打到板外面去。
-        #   （docs/coordinate_systems.md §4.4 明确警告过这一点）
-        armor_pos = np.asarray(armor.rel_pos, float)
-        if self.frame == "W":
-            # W 系：rel_pos 是绝对坐标，先换成相对云台
-            armor_pos = armor_pos - np.asarray(self_state.gimbal.pos, float)
-
-        # 枪口相对云台中心的偏移（self_state 里都是世界绝对坐标，相减即可）
-        muzzle_rel = (np.asarray(self_state.muzzle.pos, float)
-                      - np.asarray(self_state.gimbal.pos, float))
-
-        # 从枪口看向板的向量
-        aim = armor_pos - muzzle_rel
+        # ---- 第 7 步：算云台该指的角度（★ 以【枪口】为原点）----
+        # 为什么不能用云台中心：子弹从枪口射出，枪口在前 0.2m、高 8cm。
+        # 用云台中心算，1.75m 处子弹会高 10.5cm，而板半高只有 2.66cm -> 必飞。
+        # （docs/coordinate_systems.md §4.4）
+        aim = aim_pos - muzzle_rel
         dx, dy, dz = aim
 
         yaw = math.atan2(dy, dx)                                   # 绕 Z，+X->+Y 为正
@@ -185,7 +284,7 @@ class YourTracker(Tracker):
         drop = gravity_drop(flat_dist)          # 下坠多少米（正值）
         pitch_up = math.atan2(dz + drop, flat_dist)   # 抬头为正；dz 是板相对云台高度
 
-        # ---- 第 6 步：发 ShotSolution ★ 云台只认这个 ----
+        # ---- 第 8 步：发 ShotSolution ★ 云台只认这个 ----
         solution = ShotSolution(
             yaw=yaw,
             pitch=pitch_up,
@@ -195,14 +294,14 @@ class YourTracker(Tracker):
         )
         public_bus().publish(PublicMessages.CONTROL, solution)
 
-        # ---- 第 7 步：临时调试打印（整段包 try：调试代码绝不许弄死 keeper 线程）----
+        # ---- 第 9 步：临时调试打印（整段包 try：调试代码绝不许弄死 keeper 线程）----
         self._n += 1
         try:
             self._debug_print(obs, armor, self_state, dx, dy, dz, yaw, pitch_up)
         except Exception as e:
             print(f"[debug_print 出错，已忽略] {type(e).__name__}: {e}")
 
-        # ---- 第 8 步：返回预测列表 ----
+        # ---- 第 10 步：返回预测列表 ----
         return [pred]
 
     # 调试打印：每 30 次一次。任何异常都由调用方吞掉。
