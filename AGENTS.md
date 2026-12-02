@@ -29,14 +29,14 @@ python main.py
 
 ### 游戏内按键
 
-| 键 | 作用 |
-|---|---|
-| `Enter` | 选择界面逐列确认 |
+| 键                  | 作用                                   |
+| ------------------- | -------------------------------------- |
+| `Enter`           | 选择界面逐列确认                       |
 | `Enter + 1/2/3/4` | 造 Hero / Infantry / Sentry / Engineer |
-| `KP9` / `KP8` | 开/关自瞄 / 自动开火 |
-| `M` | 曲线面板 |
-| `R` / `ESC` | 复位 / 回选择界面 |
-| `1` | 切换受控车 |
+| `KP9` / `KP8`   | 开/关自瞄 / 自动开火                   |
+| `M`               | 曲线面板                               |
+| `R` / `ESC`     | 复位 / 回选择界面                      |
+| `1`               | 切换受控车                             |
 
 ⚠️ **进场必须先造一辆车**（没有受控车就没有相机）。
 ⚠️ **必须切英文输入法**，否则按键抓不到。
@@ -129,30 +129,28 @@ class ShotSolution:                # core/bus/dataflow/control.py
 
 1. **`Observation` 是「板」不是「车」** —— 消息不带目标身份，
    **哪两块板属于同一辆车由 tracker 自己判断**。
-
 2. **`Prediction` 只用于渲染，云台不认它。**
    要让云台动，必须自己发：
+
    ```python
    from core.bus.public_bus import public_bus
    from core.bus.messages import PublicMessages
    public_bus().publish(PublicMessages.CONTROL, solution)
    ```
-
 3. **异常会静默杀死 keeper 线程** —— 现象是"画面还在动、云台再也不动"。
    终端里会有 `[Keeper] 设备线程因异常退出` + traceback。按 `ESC` 回选择界面重进。
-
 4. **只改 `custom/`**；`sim/` 和 `core/` 只在必要时动。
 
 ---
 
 ## 7. 里程碑与验收
 
-| 里程碑 | 验收标准 |
-|---|---|
-| **M0 位姿解算** | 信息面板 `obs_armors` 有数；观测点贴在装甲板上。**G 系是 FLU：`rel_pos[0]`=前后(深度)、`rel_pos[1]`=左右(左正)、`rel_pos[2]`=上下** |
-| **M1 最小自瞄** | 静止靶能打中（观测位置直接算云台角 + `fire=True`） |
-| **M2 预测** | 曲线面板 `pred` 领先 `obs`；能打匀速直线目标 |
-| **M3 选板 + 火控** | 小陀螺、前哨站 |
+| 里程碑                   | 验收标准                                             |
+| ------------------------ | ---------------------------------------------------- |
+| **M0 位姿解算**    | 信息面板 `obs_armors` 有数；观测点贴在装甲板上     |
+| **M1 最小自瞄**    | 静止靶能打中（观测位置直接算云台角 + `fire=True`） |
+| **M2 预测**        | 曲线面板 `pred` 领先 `obs`；能打匀速直线目标     |
+| **M3 选板 + 火控** | 小陀螺、前哨站                                       |
 
 **有余力**：自写 PnP / 自写弹道 / 多目标 MOT / 能量机关
 
@@ -160,25 +158,25 @@ class ShotSolution:                # core/bus/dataflow/control.py
 
 ## 8. 平台给的现成工具（可以不用，也可以对照着看）
 
-| 工具 | 位置 |
-|---|---|
-| 单板 PnP（IPPE） | `custom/components/armor_solvers/ippe.py` |
-| 弹道解算（TJURM） | `custom/components/traj_solvers/tjurm_traj_solver.py` |
-| 卡尔曼 / EKF / UKF | `core/algorithms/filters/kalman.py`、`extended_kalman.py`、`unscented_kalman.py` |
-| 数学（四元数/变换/角度/距离/求交） | `core/algorithms/math/` |
-| PID / MPC | `core/algorithms/control/` |
+| 工具                               | 位置                                                                                   |
+| ---------------------------------- | -------------------------------------------------------------------------------------- |
+| 单板 PnP（IPPE）                   | `custom/components/armor_solvers/ippe.py`                                            |
+| 弹道解算（TJURM）                  | `custom/components/traj_solvers/tjurm_traj_solver.py`                                |
+| 卡尔曼 / EKF / UKF                 | `core/algorithms/filters/kalman.py`、`extended_kalman.py`、`unscented_kalman.py` |
+| 数学（四元数/变换/角度/距离/求交） | `core/algorithms/math/`                                                              |
+| PID / MPC                          | `core/algorithms/control/`                                                           |
 
 ---
 
 ## 9. 文档索引（按需读，不要全读）
 
-| 文件 | 什么时候读 |
-|---|---|
-| `README.md` | 第一次，重点看"三、要补的环节" |
-| `docs/coordinate_systems.md` | 写位姿解算之前**必读** |
-| `docs/writing_your_tracker.md` | 写跟踪器之前**必读** |
-| `docs/architecture.md` | 想搞清楚 pipeline 怎么串起来时 |
-| `docs/bus_and_messages.md` | 消息传不出去时 |
+| 文件                             | 什么时候读                     |
+| -------------------------------- | ------------------------------ |
+| `README.md`                    | 第一次，重点看"三、要补的环节" |
+| `docs/coordinate_systems.md`   | 写位姿解算之前**必读**   |
+| `docs/writing_your_tracker.md` | 写跟踪器之前**必读**     |
+| `docs/architecture.md`         | 想搞清楚 pipeline 怎么串起来时 |
+| `docs/bus_and_messages.md`     | 消息传不出去时                 |
 
 **别读 `core/` 和 `sim/` 的实现** —— 那是平台，读了浪费时间。
 
