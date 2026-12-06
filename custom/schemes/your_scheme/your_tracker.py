@@ -111,8 +111,15 @@ def _kf_F(dt: float) -> np.ndarray:
     return F
 
 
-def _kf_Q(dt: float, q: float = _KF_Q) -> np.ndarray:
-    """过程噪声：每个轴独立的匀速模型连续化离散（标准 CV 模型）"""
+def _kf_Q(dt: float, q: float = None) -> np.ndarray:
+    """过程噪声：每个轴独立的匀速模型连续化离散（标准 CV 模型）
+
+    ⚠️ q 的默认值刻意写成 None、在函数体内取 _KF_Q：
+    Python 的默认参数是在【函数定义时】求值并绑定的，写成 `q: float = _KF_Q`
+    会导致之后改模块级 _KF_Q 完全无效（调参调到怀疑人生）。
+    """
+    if q is None:
+        q = _KF_Q
     Q = np.zeros((6, 6))
     for i in range(3):
         Q[i, i]         = q * dt ** 3 / 3.0
