@@ -59,8 +59,6 @@ class YourPoseSolver(PoseSolver):
         # 为什么在这里取而不是每帧取？—— 每帧取要重新创建对象，浪费。
         self._solver = get_solver(cfg.sim.pnp_method)
 
-        # 调试用的计数器（统计 solve 被调了多少次，用来控制打印频率）
-        self._n = 0
 
     # -------------------------------------------------------------------------
     # solve 就是你的工位：平台每来一帧，喊你一次。
@@ -182,17 +180,7 @@ class YourPoseSolver(PoseSolver):
             ))
             # .append(x) == C++ 的 push_back(x)
 
-        # ---- 第 6 步：临时调试打印（M0 验收用，通过后就删掉）----
-        # 这段和算法无关，纯粹为了让你在终端看到数值。
-        self._n += 1
-        if obs_armors and self._n % 30 == 0:   # 有板 且 每 30 次调用打一条（防刷屏）
-            a = obs_armors[0]                  # 只看第一块板
-            print(f"\n===== solve() 第 {self._n} 次 | 板数 {len(obs_armors)} =====")
-            print(f"  rel_pos (G系, m)  = [{a.rel_pos[0]:8.3f}, {a.rel_pos[1]:8.3f}, {a.rel_pos[2]:8.3f}]")
-            print(f"  rel_rpy (rad)     = [{a.rel_rpy[0]:.3f}, {a.rel_rpy[1]:.3f}, {a.rel_rpy[2]:.3f}]")
-            print(f"  距离 |pos|        = {float(np.linalg.norm(a.rel_pos)):.3f} m")
-
-        # ---- 第 7 步：交卷 ----
+        # ---- 第 6 步：交卷 ----
         # Observation 两个字段：obs_armors（列表）+ timestamp（时间戳）。
         # float() 是确保类型是 Python 的 float，而不是 numpy 的标量类型。
         return Observation(obs_armors, float(frame.timestamp))

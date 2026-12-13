@@ -224,7 +224,6 @@ class YourTracker(Tracker):
     def __init__(self):
         # G 系：rel_pos 已是相对云台中心；W 系要先减云台位置
         self.frame = str(cfg.sim.frame).upper()
-        self._n = 0
 
         # ---- M2：卡尔曼滤波器（6 维状态：位置 + 速度）----
         self._kf = KalmanFilter(state_dim=6)
@@ -417,55 +416,5 @@ class YourTracker(Tracker):
         )
         public_bus().publish(PublicMessages.CONTROL, solution)
 
-        # ---- 第 9 步：临时调试打印（整段包 try：调试代码绝不许弄死 keeper 线程）----
-        self._n += 1
-        try:
-            self._debug_print(obs, armor, self_state, dx, dy, dz, yaw, pitch_up)
-        except Exception as e:
-            print(f"[debug_print 出错，已忽略] {type(e).__name__}: {e}")
-
         # ---- 第 10 步：返回预测列表 ----
         return [pred]
-
-    # 调试打印：每 30 次一次。任何异常都由调用方吞掉。
-    def _debug_print(self, obs, armor, self_state, dx, dy, dz, yaw, pitch_up):
-        if self._n % 30 != 0:
-            return
-        print(f"\n===== 本帧全部 {len(obs.obs_armors)} 块板 =====")
-        for i, a in enumerate(obs.obs_armors):
-            rp = np.asarray(a.rel_pos, float)
-            print(f"  [{i}] {str(a.entity_type):22s} size={a.armor_size!r:8s} lit={a.lit}"
-                  f"  正对度={head_on_score(a):+.2f}"
-                  f"  pos=({rp[0]:6.2f},{rp[1]:6.2f},{rp[2]:6.2f})"
-                  f"  psi={math.degrees(float(a.rel_rpy[2])):7.1f}deg")
-
-        scores = [round(head_on_score(a), 2) for a in obs.obs_armors]
-        # 用 is 比较找下标（不要用 .index()：dataclass 里含 ndarray 时可能炸）
-        idx = next((i for i, a in enumerate(obs.obs_armors) if a is armor), -1)
-        print(f"\n----- step() 第 {self._n} 次 | 看到 {len(obs.obs_armors)} 块板 -----")
-        print(f"  各板正对度: {scores}")
-        print(f"  选中第 {idx} 块, 正对度 {head_on_score(armor):.2f}")
-        flat = math.hypot(dx, dy)
-        print(f"  瞄准点 = [{dx:7.3f}, {dy:7.3f}, {dz:7.3f}] m  距离 {flat:.3f} m")
-        print(f"  弹道补偿: 飞行 {flight_time(flat) * 1000:5.1f} ms, 下坠 {gravity_drop(flat) * 100:5.2f} cm"
-              f"  (板半高 {0.055 / 2 * math.cos(math.radians(15)) * 100:.2f} cm)")
-        print(f"  -> 我算的: yaw {math.degrees(yaw):8.3f} deg   pitch_up {math.degrees(pitch_up):8.3f} deg")
-        print(f"  火控: 正对={good_angle}  云台到位={aimed}  fire={fire}  fire_key={fire_key}")
-
-        # ★ 诊断：实际云台/枪口朝向 vs 我们算的
-        try:
-            g_rpy = np.asarray(self_state.gimbal.rpy, float).reshape(-1)
-            m_rpy = np.asarray(self_state.muzzle.rpy, float).reshape(-1)
-            # 云台/枪口的 pitch 约定是"低头为正"，所以与 pitch_up 的比较要取负
-            d_yaw_g = math.degrees(g_rpy[2] - yaw)
-            d_pit_g = math.degrees(g_rpy[1] - (-pitch_up))
-            d_yaw_m = math.degrees(m_rpy[2] - yaw)
-            d_pit_m = math.degrees(m_rpy[1] - (-pitch_up))
-            print(f"  云台实际: yaw {math.degrees(g_rpy[2]):8.3f}  pitch {math.degrees(g_rpy[1]):8.3f}"
-                  f"   -> 误差 yaw {d_yaw_g:+7.3f}  pitch {d_pit_g:+7.3f}")
-            print(f"  枪口实际: yaw {math.degrees(m_rpy[2]):8.3f}  pitch {math.degrees(m_rpy[1]):8.3f}"
-                  f"   -> 误差 yaw {d_yaw_m:+7.3f}  pitch {d_pit_m:+7.3f}")
-            print(f"  [参考] 1.4m 处 1 度误差 = {math.tan(math.radians(1.0)) * 1.4 * 100:.2f} cm，"
-                  f"板半高 {0.055 / 2 * 100:.1f} cm")
-        except Exception as e:
-            print(f"  [诊断失败] {type(e).__name__}: {e}")
