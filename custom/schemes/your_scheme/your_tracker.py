@@ -1,166 +1,94 @@
 # custom/schemes/your_scheme/your_tracker.py
-# =============================================================================
-#  这个文件干什么（M1.5：最小自瞄 + 简单的选板）
-# =============================================================================
-#  平台每来一帧，在 solve() 算完位姿之后，紧接着调一次这里的 step()，问你：
-#      "板在 G 系的位置已知了，云台该往哪转？要不要开火？"
-#
-#  流程位置：
-#      pipeline.py:47  你的 solve() 算出 Observation（每块板一条 rel_pos/rel_rpy）
-#              ↓
-#      pipeline.py:50  调你的 step(obs, self_state)            ← 【本文件】
-#              ↓
-#      ★ 两件事：
-#          ① 返回 List[Prediction]  —— 只给渲染/曲线面板用
-#          ② 自己 publish ShotSolution —— ★ 云台只认这个
-#              ↓
-#      control_manager.py（要求 auto_aiming=KP9 开着）→ 转云台 / 发弹
-#
-#  ⚠️ 三个已知坑（我踩过）：
-#     1) 只 return Prediction 不发 ShotSolution —— 云台永远不动
-#     2) 按 R 复位会把 auto_aiming 强制关掉 —— 之后要重按 KP9
-#     3) 单独按 1 会切换受控车 —— 你在盯 A 车，实际控制 B 车
-# =============================================================================
+# 每帧：选板 -> 卡尔曼 -> 前推提前量 -> 弹道补偿 -> 火控 -> 发 ShotSolution
 from __future__ import annotations
 
-import math                    # atan2 / hypot / degrees
+import math
 
-import numpy as np             # 数组运算
+import numpy as np
 
-from config import cfg                                     # 全局配置
-from core.bus import public_bus                            # 公告板
+from config import cfg
+from core.bus import public_bus
 from core.bus.dataflow import ArmorObservation, Prediction, ShotSolution
-from core.bus.messages import PublicMessages               # 栏目名
+from core.bus.messages import PublicMessages
 from core.entities.property.entity_types import EntityType, TargetType
 from core.algorithms.filters.kalman import KalmanFilter
 from core.interfaces.tracker import Tracker, register_tracker
 
 
-# =============================================================================
-#  弹道补偿（重力下坠）
-# =============================================================================
-#  仿真里子弹固定 17mm：初速 25 m/s、质量 0.0032 kg、口径 0.017 m、Cd 0.3。
-#  子弹飞行时会下坠，近距离也明显：
-#      1.0 m -> 0.79 cm      2.0 m -> 3.22 cm      3.0 m -> 7.33 cm
-#  而装甲板半高只有 2.66 cm —— 所以在 2 m 以外不补偿就必打空。
-#  所以瞄准点要抬高「下坠量」。
-#
-#  阻力模型与仿真一致（dv/dt = -k v²），所以飞行时间用解析解：
-#      t = (e^{k·d} - 1) / (k·v0)
-# =============================================================================
+# ── 弹道参数（17mm 子弹）──────────────
 _BB = cfg.bullet._17mm
 _V0 = float(_BB.speed)
 _K_DRAG = (0.5 * float(cfg.sim.air_density) * float(_BB.drag_cd)
-           * math.pi * (float(_BB.caliber) / 2.0) ** 2 / float(_BB.mass))
+           * math.pi * (float(_BB.caliber) / 2.0) ** 2 / float(_BB.mass))#公式计算得到
 _G = float(cfg.sim.gravity)
 
-#: 正对度阈值：低于它说明板"斜对/背对"，子弹从侧面进不会结算伤害。
-#: cos(60°) = 0.5 —— 约 60 度以内才算正面。
+# ── 正对度阈值 ──────────────────────
 HEAD_ON_MIN = 0.5
 
-# =============================================================================
-#  M2：卡尔曼滤波 + 前推提前量
-# =============================================================================
-#  为什么需要：
-#    ① 平滑      —— 观测有噪声，云台会抖
-#    ② 估速度    —— 要打移动目标必须知道目标速度
-#    ③ 前推      —— 子弹飞过去要时间，等飞到了目标已经跑了
-#
-#  状态向量 x = [x, y, z, vx, vy, vz]（6 维，G 系：相对云台中心）
-#  观测     z = [x, y, z]（3 维，就是 PnP 给的位置）
-#
-#  匀速模型（Constant Velocity）：
-#      x' = x + v·dt
-#      v' = v
-# =============================================================================
-_KF_MAX_DT = 0.5          # 两次观测间隔超过它就不预测，直接重置（防卡顿）
-_KF_JUMP_RESET = 0.6      # 观测与预测差超过 0.6 m 视为"换了一块板"→ 重置
+# ── 卡尔曼参数 ──────────────────────
+_KF_MAX_DT = 0.5        #间隔过长防止卡顿
+_KF_JUMP_RESET = 0.6    #差值过大，说明换板，要重置
+_KF_Q = 3.0             #观测噪声
+_KF_R = 0.01 ** 2       #过程噪声
 
-#: 过程噪声谱密度（m²/s³）。越大越"不信匀速模型"，跟得快但抖。
-_KF_Q = 3.0
-#: 观测噪声方差（m²）。PnP 的量化/噪声水平，这里按 1cm 估。
-_KF_R = 0.01 ** 2
-
-# =============================================================================
-#  M3：多板归车 + 目标优先级 + 锁定
-# =============================================================================
-#  一辆车有 4 块装甲板（底盘 0.5 × 0.4 m），任意两块板相距不超过 0.64 m。
-#  所以「同一 entity_type 且相距 < 0.8 m」基本可以认定是同一辆车。
-#
-#  为什么要归车：
-#    ① 选"打哪辆车"比选"打哪块板"更符合战术（先挑威胁大的兵种）
-#    ② 锁定一辆车后不轻易换，云台才不会来回抽搐
-# =============================================================================
-_GROUP_DIST = 0.8        # m，两块板相距小于它就认为属于同一辆车
-_LOCK_KEEP_DIST = 1.0    # m，锁定车的中心移动小于它就一直锁着
-
-#: 云台"已经到位"的判据：瞄准角与云台实际角的差小于它才允许开火。
-#: 板宽 13.5cm，2.5m 处 1.5° ≈ 6.5cm ≈ 半个板 —— 再大就飞出去了。
+# ── 归车 / 锁定 / 火控 ─────────────────
+_GROUP_DIST = 0.8           
+_LOCK_KEEP_DIST = 1.0
 _FIRE_ANGLE_TOL = math.radians(1.5)
 
 
 def _wrap_pi(a: float) -> float:
-    """把角度差折到 (-π, π]，避免 ±180° 处误判。"""
+    """角度差折到 (-π, π]。"""
     return math.atan2(math.sin(a), math.cos(a))
 
 
 def _kf_F(dt: float) -> np.ndarray:
-    """状态转移矩阵：x' = x + v·dt, v' = v"""
+    """状态转移矩阵：x' = x + v·dt，v' = v。"""
     F = np.eye(6)
     F[0, 3] = F[1, 4] = F[2, 5] = dt
     return F
 
 
 def _kf_Q(dt: float, q: float = None) -> np.ndarray:
-    """过程噪声：每个轴独立的匀速模型连续化离散（标准 CV 模型）
-
-    ⚠️ q 的默认值刻意写成 None、在函数体内取 _KF_Q：
-    Python 的默认参数是在【函数定义时】求值并绑定的，写成 `q: float = _KF_Q`
-    会导致之后改模块级 _KF_Q 完全无效（调参调到怀疑人生）。
-    """
+    """过程噪声（匀速模型，三个轴各一个 2x2 块）。q=None 时取 _KF_Q。"""
     if q is None:
         q = _KF_Q
     Q = np.zeros((6, 6))
     for i in range(3):
-        Q[i, i]         = q * dt ** 3 / 3.0
-        Q[i, i + 3]     = q * dt ** 2 / 2.0
+        Q[i, i]         = q * dt ** 3 / 3.0         #位置的方差
+        Q[i, i + 3]     = q * dt ** 2 / 2.0         #位置与速度的协方差
         Q[i + 3, i]     = q * dt ** 2 / 2.0
-        Q[i + 3, i + 3] = q * dt
+        Q[i + 3, i + 3] = q * dt                    #速度的方差
     return Q
 
 
 _KF_H = np.zeros((3, 6))
-_KF_H[0, 0] = _KF_H[1, 1] = _KF_H[2, 2] = 1.0     # 只观测位置
-_KF_R_MAT = np.eye(3) * _KF_R
+_KF_H[0, 0] = _KF_H[1, 1] = _KF_H[2, 2] = 1.0       #观测矩阵
+_KF_R_MAT = np.eye(3) * _KF_R                       #观测噪声
 
 try:
-    _FIRE_DELAY = float(cfg.sim.bullet.fire_delay)   # 判定开火到子弹出现的延迟
+    _FIRE_DELAY = float(cfg.sim.bullet.fire_delay)
 except Exception:
     _FIRE_DELAY = 0.02
 
 
+# ── 弹道：飞行时间 / 下坠量 ───────────────
 def flight_time(distance: float) -> float:
-    """子弹飞过 distance 米需要多少秒（含空气阻力）。"""
+    """飞过 distance 米需要多少秒（含空气阻力）。"""
     if distance <= 0.0:
         return 0.0
     return (math.exp(_K_DRAG * distance) - 1.0) / (_K_DRAG * _V0)
 
 
 def gravity_drop(distance: float) -> float:
-    """飞 distance 米后子弹下坠多少米。"""
+    """飞过 distance 米后子弹下坠多少米。"""
     t = flight_time(distance)
     return 0.5 * _G * t * t
 
 
+# ── 板的正对度 ──────────────────────
 def head_on_score(armor) -> float:
-    """这块板"正对我们"的程度。+1 = 完全正对，-1 = 完全背对，0 = 侧面。
-
-    原理：板的外法线方向 与 "板 → 云台" 方向 的夹角余弦。
-      板外法线 = Rz(psi) · Ry(theta_0) · [1,0,0]
-               = [cosψ·cosθ, sinψ·cosθ, -sinθ]
-      （psi = rel_rpy[2]，theta_0 = rel_rpy[1]）
-      指向云台的方向 = -rel_pos 的单位向量
-    """
+    """板外法线与「板->云台」方向的夹角余弦：+1 正对，-1 背对，0 侧面。"""
     try:
         pos = np.asarray(armor.rel_pos, float).reshape(3)
         rpy = np.asarray(armor.rel_rpy, float).reshape(-1)
@@ -171,18 +99,19 @@ def head_on_score(armor) -> float:
             return -1.0
         psi = float(rpy[2])
         theta = float(rpy[1])
-    except Exception:
+    except Exception:   
         return -1.0
     normal = np.array([
         math.cos(psi) * math.cos(theta),
         math.sin(psi) * math.cos(theta),
         -math.sin(theta),
     ])
-    to_me = -pos / dist           # 从板指向云台
+    to_me = -pos / dist
     return float(normal @ to_me)
 
+
+# ── 兵种优先级（hero=1 最高 ... outpost=5 最低）──
 def vehicle_priority(entity_type) -> float:
-    """从配置读兵种优先级：数字越小越优先（hero=1 最高，outpost=5 最低）。"""
     try:
         key = str(entity_type.name).lower()
         return float(getattr(cfg.robot, key).priority)
@@ -193,52 +122,39 @@ def vehicle_priority(entity_type) -> float:
             return 9.0
 
 
+# ── 同一辆车的板归成一组 ───────────────────
 def group_by_vehicle(obs_armors):
-    """把这一帧的板按「同一辆车」聚成组，返回 list[dict]。
-
-    规则：同一 entity_type 且与组中心的距离 < _GROUP_DIST 就并入该组。
-    这是最简单的一遍扫描聚类（目标数很少，够用）。
-    """
     groups = []
-    for a in obs_armors:
+    for a in obs_armors:                #遍历板
         p = np.asarray(a.rel_pos, float)
         merged = False
-        for g in groups:
-            if g["type"] != a.entity_type:
+        for g in groups:                #遍历已有的组
+            if g["type"] != a.entity_type:      #兵种不同直接筛掉
                 continue
             if float(np.linalg.norm(p - g["center"])) < _GROUP_DIST:
-                g["armors"].append(a)
-                g["center"] = np.mean(
+                g["armors"].append(a)           #归并
+                g["center"] = np.mean(              #更新组中心
                     [np.asarray(x.rel_pos, float) for x in g["armors"]], axis=0)
                 merged = True
                 break
-        if not merged:
+        if not merged:                  #新建一组
             groups.append({"type": a.entity_type, "armors": [a], "center": p.copy()})
     return groups
 
 
-@register_tracker("yours")          # ← 选择界面 Tracker 那列显示的名字
+@register_tracker("yours")
 class YourTracker(Tracker):
-    description = "我的跟踪器：M1.5（挑最正对的那块板）"
+    description = "我的跟踪器"
 
-    def __init__(self):
-        # G 系：rel_pos 已是相对云台中心；W 系要先减云台位置
+    def __init__(self):                 #初始化
         self.frame = str(cfg.sim.frame).upper()
-
-        # ---- M2：卡尔曼滤波器（6 维状态：位置 + 速度）----
         self._kf = KalmanFilter(state_dim=6)
-        self._kf.P = np.eye(6) * 100.0     # 初始很"不确定"
-        self._kf_t = None                  # 上一次观测的时间戳
-
-        # ---- M3：目标锁定（记住上一帧锁的那辆车的中心）----
+        self._kf.P = np.eye(6) * 100.0
+        self._kf_t = None
         self._lock_center = None
 
-    # -------------------------------------------------------------------------
-    # 从这一帧所有板里挑一块：先比"正对程度"，打平时选更近的
-    # -------------------------------------------------------------------------
+    # ── 在所有板里挑：正对度最高，打平选近的 ──
     def _pick_armor(self, obs) -> ArmorObservation:
-        # 调用方已保证 obs.obs_armors 非空，所以这里一定有一块可返回（永不返回 None）。
-        # 打分：先比"正对度"（越大越好），打平时选更近的（距离取负，越大越好）。
         def key_of(a):
             return (head_on_score(a), -float(np.linalg.norm(np.asarray(a.rel_pos, float))))
 
@@ -250,123 +166,92 @@ class YourTracker(Tracker):
                 best, best_key = a, k
         return best
 
-    # -------------------------------------------------------------------------
-    # M3：先归车、再选车（带锁定）、最后在车里选板
-    # -------------------------------------------------------------------------
+    # ── 归车 -> 选车（带锁定）-> 选板 ────
     def _select_armor(self, obs):
         groups = group_by_vehicle(obs.obs_armors)
 
         def group_score(g):
-            # 排序键（元组比较，从左到右）：
-            #   ① 这车里有没有能打的板（有 > 没有）
-            #   ② 兵种优先级（数字小的优先，所以取负）
-            #   ③ 组内最大正对度（大的优先）
-            #   ④ 距离（近的优先，取负）
-            best_head = max(head_on_score(a) for a in g["armors"])
-            prio = vehicle_priority(g["type"])
-            dist = float(np.linalg.norm(g["center"]))
+            best_head = max(head_on_score(a) for a in g["armors"])#正对度
+            prio = vehicle_priority(g["type"])                    #优先级
+            dist = float(np.linalg.norm(g["center"]))             #距离
             return (best_head >= HEAD_ON_MIN, -prio, best_head, -dist)
 
         chosen = None
 
-        # ① 优先维持锁定：找离上次锁定中心最近的那辆车
         if self._lock_center is not None:
-            cand = min(groups,
+            cand = min(groups,              #找离上次锁定最近的车
                        key=lambda g: float(np.linalg.norm(g["center"] - self._lock_center)))
             if float(np.linalg.norm(cand["center"] - self._lock_center)) < _LOCK_KEEP_DIST:
-                # 但锁定的车如果已经没有能打的板，就放弃它（否则会一直空瞄）
                 if max(head_on_score(a) for a in cand["armors"]) >= HEAD_ON_MIN:
                     chosen = cand
 
-        # ② 没锁 / 锁定失效 -> 重新挑
-        if chosen is None:
+        if chosen is None:                  #重新按分数挑
             chosen = max(groups, key=group_score)
 
         self._lock_center = np.asarray(chosen["center"], float).copy()
 
-        # ③ 在锁定的这辆车里挑最正对的板（打平时选近的）
-        def key_of(a):
+        def key_of(a):          #挑正对度最高的板
             return (head_on_score(a),
                     -float(np.linalg.norm(np.asarray(a.rel_pos, float))))
         return max(chosen["armors"], key=key_of)
 
-    # -------------------------------------------------------------------------
-    # 卡尔曼一步：喂一个观测位置，返回 (滤波后的位置, 估计速度)
-    # -------------------------------------------------------------------------
+    # ── 卡尔曼一步：喂观测，返回 (位置, 速度) ──
     def _kf_step(self, z, t):
         need_reset = self._kf_t is None
         dt = 0.0
         if not need_reset:
             dt = t - self._kf_t
-            if dt <= 1e-6 or dt > _KF_MAX_DT:
+            if dt <= 1e-6 or dt > _KF_MAX_DT:       #时间没走、卡退
                 need_reset = True
             else:
-                # 用"上次状态 + 速度×dt"预测本帧，差太多说明换了一块板
-                pred = self._kf.x[:3] + self._kf.x[3:] * dt
-                if float(np.linalg.norm(z - pred)) > _KF_JUMP_RESET:
+                pred = self._kf.x[:3] + self._kf.x[3:] * dt     #预测位置（其实是假预测）
+                if float(np.linalg.norm(z - pred)) > _KF_JUMP_RESET:    #相差距离过大->重置
                     need_reset = True
 
-        if need_reset:
-            # 重启滤波器：位置直接取观测。
-            # ★ 但速度要留着 —— 一辆车有 4 块板，最正对的那块会随目标移动而切换，
-            #   换板时位置会跳一下，可整辆车的速度没变。丢掉速度就从零重新收敛，很浪费。
-            v_prev = self._kf.x[3:].copy()
+        if need_reset:#重置分支
+            v_prev = self._kf.x[3:].copy()          #先将上次的速度存起来
             self._kf.restart()
             self._kf.P = np.eye(6) * 100.0
             self._kf.x = np.zeros(6)
-            self._kf.x[0:3] = np.asarray(z, float)
-            if float(np.linalg.norm(v_prev)) < 5.0:      # 只保留合理速度，防止脏数据
+            self._kf.x[0:3] = np.asarray(z, float)  #位置直接用观测
+            if float(np.linalg.norm(v_prev)) < 5.0: #速度保留
                 self._kf.x[3:] = v_prev
-        else:
+        else:                                       #卡尔曼的predict
             self._kf.predict(_kf_F(dt), _kf_Q(dt))
 
-        self._kf.update(np.asarray(z, float), _KF_H, _KF_R_MAT)
+        self._kf.update(np.asarray(z, float), _KF_H, _KF_R_MAT) 
         self._kf_t = t
         return self._kf.x[:3].copy(), self._kf.x[3:].copy()
 
-    # -------------------------------------------------------------------------
-    # step 是你的工位：每帧被调一次
-    # -------------------------------------------------------------------------
+    # ── 每帧被调一次 ───────────────────
     def step(self, obs, self_state):
-
-        # ---- 第 1 步：没有观测就什么都不做 ----
         if obs is None or not obs.obs_armors:
             return []
 
-        # ---- 第 2 步：归车 -> 选车（带锁定）-> 选板（M3）----
-        armor = self._select_armor(obs)
+        armor = self._select_armor(obs)                     #选板
+        good_angle = head_on_score(armor) >= HEAD_ON_MIN    #火控条件1
 
-        # ★ 火控条件 1：板必须正对我们（否则子弹从侧面进，命中不结算）
-        good_angle = head_on_score(armor) >= HEAD_ON_MIN
-
-        # ---- 第 3 步：实体类型 -> 跟踪通道 ----
-        if armor.entity_type == EntityType.Rune:
+        if armor.entity_type == EntityType.Rune:            #兵种决定通道，火控策略不同
             tt = TargetType.RUNE
         elif armor.entity_type == EntityType.Outpost:
             tt = TargetType.OUTPOST
         else:
             tt = TargetType.ROBOT
 
-        # ---- 第 4 步：卡尔曼滤波 -> 平滑位置 + 估速度 ----
-        # 观测量 = PnP 给的位置（G 系下已经是相对云台）
-        meas = np.asarray(armor.rel_pos, float)
-        if self.frame == "W":          
+        meas = np.asarray(armor.rel_pos, float)             #取出pnp给的位姿
+        if self.frame == "W":
             meas = meas - np.asarray(self_state.gimbal.pos, float)
-        pos_f, vel_f = self._kf_step(meas, float(obs.timestamp))
+        pos_f, vel_f = self._kf_step(meas, float(obs.timestamp))#喂给卡尔曼
 
-        # ---- 第 5 步：前推提前量（子弹飞过去要时间）----
-        # total_delay = 发弹延迟 + 飞行时间；而飞行时间取决于距离，
-        # 距离又取决于前推到哪儿 —— 所以迭代两次收敛。
-        muzzle_rel = (np.asarray(self_state.muzzle.pos, float)
+        muzzle_rel = (np.asarray(self_state.muzzle.pos, float)   #枪口相对云台的距离
                       - np.asarray(self_state.gimbal.pos, float))
         aim_pos = pos_f.copy()
-        total_delay = 0.0
+        total_delay = 0.0             #计算提前量
         for _ in range(2):
             dist_now = float(np.linalg.norm(aim_pos - muzzle_rel))
             total_delay = _FIRE_DELAY + flight_time(dist_now)
             aim_pos = pos_f + vel_f * total_delay
 
-        # ---- 第 6 步：组 Prediction（填【前推后】的位置，只给渲染看）----
         pred = Prediction(
             target_type=tt,
             center=aim_pos.copy(),
@@ -375,46 +260,33 @@ class YourTracker(Tracker):
             is_tracking=True,
         )
 
-        # ---- 第 7 步：算云台该指的角度（★ 以【枪口】为原点）----
-        # 为什么不能用云台中心：子弹从枪口射出，枪口在前 0.2m、高 8cm。
-        # 用云台中心算，1.75m 处子弹会高 10.5cm，而板半高只有 2.66cm -> 必飞。
-        # （docs/coordinate_systems.md §4.4）
-        aim = aim_pos - muzzle_rel
-        dx, dy, dz = aim
+        aim = aim_pos - muzzle_rel      #从枪口指向目标的向量
+        dx, dy, dz = aim                #拆解成三个分量
 
-        yaw = math.atan2(dy, dx)                                   # 绕 Z，+X->+Y 为正
+        yaw = math.atan2(dy, dx)        #偏航角
+        flat_dist = math.hypot(dx, dy)      
+        drop = gravity_drop(flat_dist)
+        pitch_up = math.atan2(dz + drop, flat_dist) #抬头角
 
-        # ★ 弹道补偿：瞄准点抬高「子弹在这段距离上的下坠量」
-        flat_dist = math.hypot(dx, dy)          # 水平距离
-        drop = gravity_drop(flat_dist)          # 下坠多少米（正值）
-        pitch_up = math.atan2(dz + drop, flat_dist)   # 抬头为正；dz 是板相对云台高度
-
-        # ---- 第 8 步：火控判定 ----
-        # ★ 条件 2：云台必须已经转到位（否则子弹朝旧方向飞出去）
-        try:
+        try:            #火控条件2
             g_rpy = np.asarray(self_state.gimbal.rpy, float).reshape(-1)
             yaw_err = abs(_wrap_pi(g_rpy[2] - yaw))
-            # 云台 pitch 约定是"低头为正"，我们算的是"抬头为正" -> 取负比较
             pitch_err = abs(_wrap_pi(g_rpy[1] - (-pitch_up)))
             aimed = (yaw_err < _FIRE_ANGLE_TOL) and (pitch_err < _FIRE_ANGLE_TOL)
         except Exception:
-            aimed = True          # 拿不到云台状态就不拦（别把自己卡死）
+            aimed = True
 
-        # fire_key：从 psi 推出"这是几号板"（0~3），单发模式靠它判"新一发"
         fire_key = int(round(float(armor.rel_rpy[2]) / (math.pi / 2.0))) % 4
-
         fire = bool(good_angle and aimed)
 
-        # ---- 第 9 步：发 ShotSolution ★ 云台只认这个 ----
         solution = ShotSolution(
             yaw=yaw,
             pitch=pitch_up,
             fire=fire,
-            fire_mode="auto",         # 连发；单发可改 "single" + fire_key
+            fire_mode="auto",
             fire_key=fire_key,
             timestamp=obs.timestamp,
         )
         public_bus().publish(PublicMessages.CONTROL, solution)
 
-        # ---- 第 10 步：返回预测列表 ----
         return [pred]
