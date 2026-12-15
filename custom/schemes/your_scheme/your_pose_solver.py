@@ -24,10 +24,10 @@ class YourPoseSolver(PoseSolver):
     # ── 每帧被调一次：像素 4 点 -> 三维位姿 ──
     def solve(self, frame, self_state) -> Observation:
         # ── 取自车信息 ──────────────
-        cam = self_state.camera
-        K = cam.K
+        cam = self_state.camera             #取出状态参量
+        K = cam.K                           #内参矩阵
         R_cam_to_abs = rpy_to_R(cam.rpy)
-        camera_pos_gimbal = (np.asarray(cam.pos, float)
+        camera_pos_gimbal = (np.asarray(cam.pos, float)                 #相机相对云台的距离
                              - np.asarray(self_state.gimbal.pos, float))
 
         # ── 准备装每块板的观测 ───────────
@@ -48,7 +48,7 @@ class YourPoseSolver(PoseSolver):
             tilt_deg = (cfg.outpost.armor_tilt
                         if det.entity_type == EntityType.Outpost
                         else cfg.robot.armor_tilt)
-            mount_pitch = math.radians(float(tilt_deg))
+            mount_pitch = math.radians(float(tilt_deg))     #角度->弧度
 
             # ── 单板 PnP：像素 4 点 -> C' 系位置 + 姿态 ──
             pos_C, rpy_C = self._solver.estimate(
